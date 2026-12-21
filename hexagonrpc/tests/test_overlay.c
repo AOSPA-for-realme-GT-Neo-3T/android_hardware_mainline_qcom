@@ -227,6 +227,74 @@ static int test_rename_and_remove(const char *root, const char *overlay)
 	return 0;
 }
 
+static int test_dotdot_rejected(const char *root, const char *overlay)
+{
+	struct hexagonfs_fd *fds[HEXAGONFS_MAX_FD] = { 0 };
+	struct hexagonfs_dirent dir = {
+		.name = "root",
+		.ops = &hexagonfs_mapped_ops,
+		.u.phys = root,
+	};
+	char escaped[PATH_MAX];
+	char vpath[PATH_MAX];
+	const char *base;
+	int fd, ret;
+
+	ret = hexagonfs_set_overlay(overlay);
+	if (ret)
+		return 1;
+
+	ret = hexagonfs_open_root(fds, &dir);
+	if (ret < 0)
+		return 1;
+
+	base = strrchr(overlay, '/');
+	base = base ? base + 1 : overlay;
+	snprintf(escaped, sizeof(escaped), "%s-escape", overlay);
+	snprintf(vpath, sizeof(vpath),
+		"/persist/sensors/config/../../../../%s-escape", base);
+
+	/* Opening for writing must not create a file outside the overlay. */
+	errno = 0;
+	fd = hexagonfs_openat_write(fds, 0, 0, vpath, 0);
+	if (fd >= 0)
+		hexagonfs_close(fds, fd);
+	if (fd != -EINVAL || access(escaped, F_OK) == 0) {
+		fprintf(stderr, "write with '..' was not rejected: fd=%d\n", fd);
+		unlink(escaped);
+		hexagonfs_close(fds, 0);
+		return 1;
+	}
+
+	/* remove must not unlink a file outside the overlay. */
+	ret = write_file(escaped, "sentinel");
+	if (ret) {
+		hexagonfs_close(fds, 0);
+		return 1;
+	}
+	ret = hexagonfs_remove(fds, 0, 0, vpath);
+	if (ret != -EINVAL || access(escaped, F_OK) != 0) {
+		fprintf(stderr, "remove with '..' was not rejected: ret=%d\n", ret);
+		unlink(escaped);
+		hexagonfs_close(fds, 0);
+		return 1;
+	}
+
+	/* rename must not move a file outside the overlay. */
+	ret = hexagonfs_rename(fds, 0, 0, vpath, "/persist/sensors/moved");
+	if (ret != -EINVAL || access(escaped, F_OK) != 0) {
+		fprintf(stderr, "rename with '..' was not rejected: ret=%d\n", ret);
+		unlink(escaped);
+		hexagonfs_close(fds, 0);
+		return 1;
+	}
+
+	unlink(escaped);
+	hexagonfs_close(fds, 0);
+
+	return 0;
+}
+
 static void remove_tree(const char *path)
 {
 	char cmd[PATH_MAX + 16];
@@ -280,6 +348,9 @@ int main(void)
 		goto out;
 
 	if (test_rename_and_remove(root, overlay))
+		goto out;
+
+	if (test_dotdot_rejected(root, overlay))
 		goto out;
 
 	ret = 0;

@@ -162,6 +162,27 @@ bool hexagonfs_overlay_enabled(void)
 	return overlay_enabled();
 }
 
+/*
+ * Overlay paths are joined as text and resolved by the kernel, so a ".."
+ * segment would leave the overlay directory.
+ */
+static bool has_dotdot_segment(const char *path)
+{
+	size_t len;
+
+	while (*path != '\0') {
+		len = strcspn(path, "/");
+		if (len == 2 && path[0] == '.' && path[1] == '.')
+			return true;
+
+		path += len;
+		while (*path == '/')
+			path++;
+	}
+
+	return false;
+}
+
 /* Map a DSP-visible path to the path below the overlay directory. */
 static int overlay_phys_path(const char *vpath, char *buf, size_t size)
 {
@@ -169,6 +190,9 @@ static int overlay_phys_path(const char *vpath, char *buf, size_t size)
 
 	if (!overlay_enabled())
 		return -ENOSYS;
+
+	if (has_dotdot_segment(vpath))
+		return -EINVAL;
 
 	ret = snprintf(buf, size, "%s/%s", overlay_root, overlay_relative(vpath));
 	if (ret < 0 || (size_t) ret >= size)
