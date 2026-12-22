@@ -48,7 +48,10 @@ class SscSensor {
 
     // Creates the libssc object synchronously; returns nullptr when the DSP does
     // not provide this sensor kind.
-    static std::unique_ptr<SscSensor> Create(SscSensorKind kind, int32_t handle);
+    // timeout_ms > 0 bounds the call: libssc otherwise waits up to 100 s for the DSP's
+    // registry sensor.
+    static std::unique_ptr<SscSensor> Create(SscSensorKind kind, int32_t handle,
+                                             int64_t timeout_ms = 0);
 
     ~SscSensor();
 

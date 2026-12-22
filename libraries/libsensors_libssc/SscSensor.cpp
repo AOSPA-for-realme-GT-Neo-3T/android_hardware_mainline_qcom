@@ -95,31 +95,61 @@ SscSensor::~SscSensor() {
     }
 }
 
-std::unique_ptr<SscSensor> SscSensor::Create(SscSensorKind kind, int32_t handle) {
+std::unique_ptr<SscSensor> SscSensor::Create(SscSensorKind kind, int32_t handle,
+                                             int64_t timeout_ms) {
     GError* error = nullptr;
     SSCSensor* sensor = nullptr;
+    GCancellable* cancellable = nullptr;
+    GSource* timer = nullptr;
+    if (timeout_ms > 0) {
+        // The libssc *_sync() helpers iterate the default GMainContext on this thread
+        // while they wait, so the timeout fires here too: cancelling from another
+        // thread would run libqmi's cancel handlers concurrently with libqmi itself.
+        cancellable = g_cancellable_new();
+        timer = g_timeout_source_new(static_cast<guint>(timeout_ms));
+        g_source_set_callback(
+                timer,
+                [](gpointer data) -> gboolean {
+                    g_cancellable_cancel(G_CANCELLABLE(data));
+                    return G_SOURCE_REMOVE;
+                },
+                g_object_ref(cancellable), g_object_unref);
+        g_source_attach(timer, g_main_context_default());
+    }
     switch (kind) {
         case SscSensorKind::kAccelerometer:
-            sensor = SSC_SENSOR(ssc_sensor_accelerometer_new_sync(nullptr, &error));
+            sensor = SSC_SENSOR(ssc_sensor_accelerometer_new_sync(cancellable, &error));
             break;
         case SscSensorKind::kGyroscope:
-            sensor = SSC_SENSOR(ssc_sensor_gyroscope_new_sync(nullptr, &error));
+            sensor = SSC_SENSOR(ssc_sensor_gyroscope_new_sync(cancellable, &error));
             break;
         case SscSensorKind::kMagnetometer:
-            sensor = SSC_SENSOR(ssc_sensor_magnetometer_new_sync(nullptr, &error));
+            sensor = SSC_SENSOR(ssc_sensor_magnetometer_new_sync(cancellable, &error));
             break;
         case SscSensorKind::kLight:
-            sensor = SSC_SENSOR(ssc_sensor_light_new_sync(nullptr, &error));
+            sensor = SSC_SENSOR(ssc_sensor_light_new_sync(cancellable, &error));
             break;
         case SscSensorKind::kProximity:
-            sensor = SSC_SENSOR(ssc_sensor_proximity_new_sync(nullptr, &error));
+            sensor = SSC_SENSOR(ssc_sensor_proximity_new_sync(cancellable, &error));
             break;
         case SscSensorKind::kCompass:
-            sensor = SSC_SENSOR(ssc_sensor_compass_new_sync(nullptr, &error));
+            sensor = SSC_SENSOR(ssc_sensor_compass_new_sync(cancellable, &error));
             break;
     }
+    if (timer != nullptr) {
+        g_source_destroy(timer);
+        g_source_unref(timer);
+    }
+    const bool timed_out = cancellable != nullptr && g_cancellable_is_cancelled(cancellable);
+    if (cancellable != nullptr) {
+        g_object_unref(cancellable);
+    }
     if (sensor == nullptr) {
-        LOG(INFO) << "SSC " << SscSensorKindName(kind) << " not available: " << ErrorMessage(error);
+        LOG(INFO) << "SSC " << SscSensorKindName(kind) << " not available: "
+                  << (timed_out ? "discovery time budget used up (" + std::to_string(timeout_ms) +
+                                          " ms): "
+                                : std::string())
+                  << ErrorMessage(error);
         g_clear_error(&error);
         return nullptr;
     }

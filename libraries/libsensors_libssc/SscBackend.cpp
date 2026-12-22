@@ -12,6 +12,7 @@
 #include <libsensors_common/SensorEvents.h>
 #include <libsensors_common/Settings.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <thread>
@@ -21,6 +22,8 @@ namespace aidl::android::hardware::sensors::mainline {
 namespace {
 
 constexpr int kDiscoveryRetryMs = 1000;
+constexpr int64_t kRetryBudgetMs = 5000;
+constexpr int64_t kMinBudgetMs = 10000;
 
 const SscSensorKind kAllKinds[] = {
         SscSensorKind::kAccelerometer, SscSensorKind::kGyroscope, SscSensorKind::kMagnetometer,
@@ -78,11 +81,17 @@ void SscBackend::OnEvent(const Event& event, bool wakeup) {
 void SscBackend::DiscoverSensors() {
     // Runs on the GLib worker thread. The sensor DSP may still be booting
     // when the HAL starts; optionally keep trying for a while.
-    const int64_t wait_ms = Settings::Get().GetInt("ssc.discovery_wait_ms", 0);
+    // 0 (unset) still allows one pass of normal length
+    const int64_t wait_ms =
+            std::max<int64_t>(Settings::Get().GetInt("ssc.discovery_wait_ms", 0), kMinBudgetMs);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    // The retry pass may run past the deadline, but only once, by kRetryBudgetMs in total
+    const auto hard_deadline = deadline + std::chrono::milliseconds(kRetryBudgetMs);
     std::vector<SscSensorKind> kinds = ConfiguredKinds();
 
+    bool retry_pass = false;
     while (true) {
+        bool found_new = false;
         for (SscSensorKind kind : kinds) {
             bool already = false;
             for (const auto& [handle, sensor] : sensors_) {
@@ -91,7 +100,25 @@ void SscBackend::DiscoverSensors() {
             if (already) {
                 continue;
             }
-            std::unique_ptr<SscSensor> sensor = SscSensor::Create(kind, next_handle_);
+            // The framework waits for this HAL with a watchdog (system_server is killed
+            // after 60 s), so discovery has a hard budget; a retry pass after the registry
+            // came up gets a short one of its own.
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t budget_ms =
+                    retry_pass ? std::min<int64_t>(
+                                         kRetryBudgetMs,
+                                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 hard_deadline - now)
+                                                 .count())
+                               : std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                                       now)
+                                         .count();
+            if (budget_ms <= 0) {
+                LOG(WARNING) << "SSC discovery time budget used up, "
+                             << SscSensorKindName(kind) << " not tried";
+                continue;
+            }
+            std::unique_ptr<SscSensor> sensor = SscSensor::Create(kind, next_handle_, budget_ms);
             if (!sensor) {
                 continue;
             }
@@ -100,8 +127,23 @@ void SscBackend::DiscoverSensors() {
                     [this](const Event& event, bool wakeup) { OnEvent(event, wakeup); });
             LOG(INFO) << "SSC sensor discovered: " << sensor->Describe();
             sensors_[sensor->GetHandle()] = std::move(sensor);
+            found_new = true;
         }
-        if (sensors_.size() == kinds.size() || std::chrono::steady_clock::now() >= deadline) {
+        if (sensors_.size() == kinds.size()) {
+            break;
+        }
+        // libssc waits up to 100 s per sensor for the DSP's registry sensor. Kinds tried
+        // before the registry came up failed although they may exist: once a pass finds a
+        // sensor, the registry is up, so give the missing kinds one more pass. A kind the
+        // DSP does not have fails within milliseconds then.
+        if (found_new && !retry_pass) {
+            LOG(INFO) << "Sensor DSP registry is up; retrying " << kinds.size() - sensors_.size()
+                      << " missing sensor kind(s)";
+            retry_pass = true;
+            continue;
+        }
+        retry_pass = false;
+        if (std::chrono::steady_clock::now() >= deadline) {
             break;
         }
         LOG(INFO) << "Waiting for the sensor DSP (" << sensors_.size() << "/" << kinds.size()
