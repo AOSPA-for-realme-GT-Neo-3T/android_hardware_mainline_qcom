@@ -22,6 +22,7 @@
 #ifndef HEXAGONFS_H
 #define HEXAGONFS_H
 
+#include <dirent.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
@@ -62,6 +63,9 @@ struct hexagonfs_fd {
 	struct hexagonfs_fd *up;
 	/* Path of the file relative to the root of the served tree. */
 	char *vpath;
+	/* readdir: overlay-only entries, listed after the read-only ones */
+	DIR *overlay_dir;
+	bool overlay_listing;
 	void *data;
 
 	struct hexagonfs_file_ops *ops;
@@ -75,6 +79,7 @@ extern struct hexagonfs_file_ops hexagonfs_virt_dir_ops;
 
 int hexagonfs_set_overlay(const char *dir);
 bool hexagonfs_overlay_enabled(void);
+void hexagonfs_overlay_drop_stale_registry(void);
 
 int hexagonfs_open_root(struct hexagonfs_fd **fds, struct hexagonfs_dirent *root);
 int hexagonfs_openat(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name);

@@ -26,12 +26,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
 
 #include "interface/adsp_listener.h"
 #include "iobuffer.h"
 #include "listener.h"
-
-#define HRPC_INBUFS_MAX (512 * 1024)
 
 static int count_sizes_in_type4(const struct hrpc_inner_type_def_interp4 *type,
 				const struct fastrpc_io_buffer **curr_inbuf,
@@ -428,6 +427,7 @@ static int return_for_next_invoke(int fd,
 				  struct fastrpc_io_buffer **decoded)
 {
 	struct fastrpc_decoder_context *ctx;
+#define HRPC_INBUFS_MAX (512 * 1024)
 	char *inbufs = NULL;
 	char *outbufs = NULL;
 	uint32_t inbufs_len;
@@ -565,8 +565,7 @@ static int invoke_requested_procedure(size_t n_ifaces,
 		fprintf(stderr, "Method %u invoked with %u/%u buffers, signature mismatch\n",
 				method, REMOTE_SCALARS_INBUFS(sc), n_out);
 
-		*returned = calloc(n_out ? n_out : 1,
-				   sizeof(struct fastrpc_io_buffer));
+		*returned = calloc(n_out, sizeof(struct fastrpc_io_buffer));
 		if (*returned == NULL) {
 			*result = AEE_ENOMEMORY;
 			return 1;
@@ -589,7 +588,34 @@ static int invoke_requested_procedure(size_t n_ifaces,
 		return 1;
 	}
 
+#ifdef HEXAGONRPC_VERBOSE
+	{
+		/*
+		 * Bring-up timing: how long the host took for this call, how
+		 * long the DSP was busy since the previous reply, and every call
+		 * that failed.
+		 */
+		static struct timespec last_done;
+		struct timespec t0, t1;
+		long busy_ms, dsp_ms;
+
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		*result = impl->impl(ifaces[handle]->data, decoded, *returned);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+
+		busy_ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+		dsp_ms = last_done.tv_sec ?
+			 (t0.tv_sec - last_done.tv_sec) * 1000 + (t0.tv_nsec - last_done.tv_nsec) / 1000000 : 0;
+		last_done = t1;
+
+		if (busy_ms >= 50 || dsp_ms >= 200 || *result)
+			printf("rpc %s.%u: host %ld ms, dsp %ld ms before, result 0x%x\n",
+			       ifaces[handle]->name ? ifaces[handle]->name : "?",
+			       method, busy_ms, dsp_ms, *result);
+	}
+#else
 	*result = impl->impl(ifaces[handle]->data, decoded, *returned);
+#endif
 
 	return 0;
 }

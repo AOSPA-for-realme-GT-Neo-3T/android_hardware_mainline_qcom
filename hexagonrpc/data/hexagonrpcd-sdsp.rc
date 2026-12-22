@@ -1,4 +1,6 @@
-service vendor.hexagonrpcd-sdsp /vendor/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /vendor/etc/hexagonrpcd-root
+service vendor.hexagonrpcd-sdsp /vendor/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /vendor/etc/hexagonrpcd-root -O /data/vendor/hexagonrpcd/sdsp
     class core
     user system
     group system
+    # RMX3371 bring-up: every file the SLPI asks for goes to the kernel log
+    stdio_to_kmsg

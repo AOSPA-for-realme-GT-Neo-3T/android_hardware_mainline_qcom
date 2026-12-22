@@ -359,6 +359,12 @@ int main(int argc, char* argv[])
 	int fd, ret, opt;
 	bool attach_sns = false;
 
+	/*
+	 * Line-buffer stdout: under a service manager it is a pipe, and the
+	 * file-service trace would otherwise sit in the stdio buffer.
+	 */
+	setvbuf(stdout, NULL, _IOLBF, 0);
+
 	progs = malloc(sizeof(const char *) * argc);
 	if (progs == NULL) {
 		perror("Could not list client programs");
@@ -416,7 +422,14 @@ int main(int argc, char* argv[])
 
 	printf("Starting %s (%s) on %s\n", argv[0], attach_sns? "INIT_ATTACH_SNS": "INIT_ATTACH", fastrpc_node);
 
-	fd = open(fastrpc_node, O_RDWR);
+	/* The SLPI can publish its FastRPC node after class core starts.
+	 * Avoid losing a full init restart interval during sensor discovery. */
+	for (unsigned int tries = 0; ; tries++) {
+		fd = open(fastrpc_node, O_RDWR);
+		if (fd >= 0 || !attach_sns || errno != ENOENT || tries >= 50)
+			break;
+		usleep(100000);
+	}
 	if (fd < 0) {
 		fprintf(stderr, "Could not open FastRPC node (%s): %s\n", fastrpc_node, strerror(errno));
 		goto err_free_pids;
@@ -427,6 +440,8 @@ int main(int argc, char* argv[])
 		if (ret)
 			fprintf(stderr, "Could not initialize write overlay %s: %s\n",
 					overlay_dir, strerror(-ret));
+		else
+			hexagonfs_overlay_drop_stale_registry();
 	}
 
 	if (attach_sns)

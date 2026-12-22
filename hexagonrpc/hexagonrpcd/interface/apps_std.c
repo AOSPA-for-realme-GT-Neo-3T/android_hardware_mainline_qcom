@@ -147,6 +147,7 @@ const struct hrpc_method_def_interp4 apps_std_fopen_with_env_fd_def = {
 
 #define W	{ HRPC_ARG_WORD, sizeof(uint32_t) }
 #define S	{ HRPC_ARG_BLOB_SEQ, sizeof(char) }
+#define O	{ HRPC_ARG_OUT_BLOB, sizeof(uint32_t) }
 
 APPS_STD_SIMPLE_DEF(apps_std_fsync, 23, W);
 APPS_STD_SIMPLE_DEF(apps_std_fremove, 24, S);

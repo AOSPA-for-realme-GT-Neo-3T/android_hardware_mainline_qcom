@@ -38,6 +38,7 @@ extern struct hrpc_method_def_interp4 apps_std_mkdir_def;
 extern struct hrpc_method_def_interp4 apps_std_stat_def;
 extern struct hrpc_method_def_interp4 apps_std_fsync_def;
 extern struct hrpc_method_def_interp4 apps_std_fremove_def;
+extern struct hrpc_method_def_interp4 apps_std_mkdir_def;
 extern struct hrpc_method_def_interp4 apps_std_frename_def;
 extern struct hrpc_method_def_interp4 apps_std_fopen_fd_def;
 extern struct hrpc_method_def_interp4 apps_std_fclose_fd_def;

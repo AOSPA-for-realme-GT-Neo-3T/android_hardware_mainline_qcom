@@ -19,6 +19,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -75,6 +76,9 @@ static struct hexagonfs_fd *pop_dir(struct hexagonfs_fd *dir,
 
 		if (!dir->is_assigned) {
 			dir->ops->close(dir->data);
+			if (dir->overlay_dir != NULL)
+				closedir(dir->overlay_dir);
+			free(dir->vpath);
 			free(dir);
 		}
 	} else {
@@ -108,6 +112,8 @@ static void destroy_file_descriptor(struct hexagonfs_fd *fd)
 	while (curr != NULL && !curr->is_assigned) {
 		next = curr->up;
 		curr->ops->close(curr->data);
+		if (curr->overlay_dir != NULL)
+			closedir(curr->overlay_dir);
 		free(curr->vpath);
 		free(curr);
 
@@ -126,14 +132,6 @@ static void destroy_file_descriptor(struct hexagonfs_fd *fd)
  * overlay only adds a second physical location and the copy-up step.
  */
 static char *overlay_root;
-
-static const char *overlay_relative(const char *vpath)
-{
-	while (*vpath == '/')
-		vpath++;
-
-	return vpath;
-}
 
 static bool overlay_enabled(void)
 {
@@ -157,44 +155,127 @@ int hexagonfs_set_overlay(const char *dir)
 	return 0;
 }
 
+static bool overlay_dir_has_files(const char *path)
+{
+	struct dirent *ent;
+	bool found = false;
+	DIR *dir;
+
+	dir = opendir(path);
+	if (dir == NULL)
+		return false;
+
+	while (!found && (ent = readdir(dir)) != NULL)
+		found = strcmp(ent->d_name, ".") && strcmp(ent->d_name, "..");
+
+	closedir(dir);
+
+	return found;
+}
+
+/*
+ * Leftovers of sensor registry rebuilds that never completed: temp.json is the
+ * sensors PD's scratch file for one group (always rewritten, never read), and a
+ * version file without a single registry group in the overlay was written by a
+ * rebuild whose groups never landed. Either one would hide the intact stock
+ * registry and its version below, so drop them before the DSP attaches.
+ */
+void hexagonfs_overlay_drop_stale_registry(void)
+{
+	static const char *const bases[] = {
+		"mnt/vendor/persist/sensors/registry",
+		"persist/sensors/registry",
+	};
+	char path[PATH_MAX];
+	size_t i;
+
+	if (!overlay_enabled())
+		return;
+
+	for (i = 0; i < sizeof(bases) / sizeof(*bases); i++) {
+		snprintf(path, sizeof(path), "%s/%s/temp.json", overlay_root, bases[i]);
+		if (unlink(path) == 0)
+			printf("overlay: dropped stale %s\n", path);
+
+		snprintf(path, sizeof(path), "%s/%s/registry", overlay_root, bases[i]);
+		if (overlay_dir_has_files(path))
+			continue;
+
+		snprintf(path, sizeof(path), "%s/%s/sns_reg_version", overlay_root, bases[i]);
+		if (unlink(path) == 0)
+			printf("overlay: dropped %s (no registry group in the overlay)\n", path);
+	}
+}
+
 bool hexagonfs_overlay_enabled(void)
 {
 	return overlay_enabled();
 }
 
 /*
- * Overlay paths are joined as text and resolved by the kernel, so a ".."
- * segment would leave the overlay directory.
+ * Resolve "." and ".." in a DSP-visible path lexically, as walk_openat does
+ * for the read-only tree. The sensors PD writes through paths such as
+ * ".../registry/registry/../sns_reg_version", which must not depend on the
+ * overlay holding a "registry/registry" directory, and no path may climb out
+ * of the overlay directory.
  */
-static bool has_dotdot_segment(const char *path)
+static int overlay_normalize(const char *vpath, char *out, size_t size)
 {
-	size_t len;
+	size_t len = 0;
+	const char *seg = vpath, *end;
+	size_t seglen;
 
-	while (*path != '\0') {
-		len = strcspn(path, "/");
-		if (len == 2 && path[0] == '.' && path[1] == '.')
-			return true;
+	out[0] = '\0';
 
-		path += len;
-		while (*path == '/')
-			path++;
+	while (*seg != '\0') {
+		while (*seg == '/')
+			seg++;
+		if (*seg == '\0')
+			break;
+
+		end = strchr(seg, '/');
+		seglen = end ? (size_t) (end - seg) : strlen(seg);
+
+		if (seglen == 1 && seg[0] == '.') {
+			/* nothing */
+		} else if (seglen == 2 && seg[0] == '.' && seg[1] == '.') {
+			if (len == 0)
+				return -EACCES;
+			while (len > 0 && out[len - 1] != '/')
+				len--;
+			if (len > 0)
+				len--;	/* the separating slash */
+			out[len] = '\0';
+		} else {
+			if (len + (len ? 1 : 0) + seglen >= size)
+				return -ENAMETOOLONG;
+			if (len)
+				out[len++] = '/';
+			memcpy(out + len, seg, seglen);
+			len += seglen;
+			out[len] = '\0';
+		}
+
+		seg += seglen;
 	}
 
-	return false;
+	return len ? 0 : -EINVAL;
 }
 
 /* Map a DSP-visible path to the path below the overlay directory. */
 static int overlay_phys_path(const char *vpath, char *buf, size_t size)
 {
+	char norm[PATH_MAX];
 	int ret;
 
 	if (!overlay_enabled())
 		return -ENOSYS;
 
-	if (has_dotdot_segment(vpath))
-		return -EINVAL;
+	ret = overlay_normalize(vpath, norm, sizeof(norm));
+	if (ret)
+		return ret;
 
-	ret = snprintf(buf, size, "%s/%s", overlay_root, overlay_relative(vpath));
+	ret = snprintf(buf, size, "%s/%s", overlay_root, norm);
 	if (ret < 0 || (size_t) ret >= size)
 		return -ENAMETOOLONG;
 
@@ -339,8 +420,6 @@ int hexagonfs_open_root(struct hexagonfs_fd **fds, struct hexagonfs_dirent *root
 	return ret;
 
 err:
-	if (fd->data != NULL)
-		fd->ops->close(fd->data);
 	free(fd->vpath);
 err_free_fd:
 	free(fd);
@@ -577,10 +656,17 @@ int hexagonfs_openat_write(struct hexagonfs_fd **fds, int rootfd, int dirfd,
 	if (ret)
 		return ret;
 
-	ret = copy_up(fds, rootfd, dirfd, vpath);
-	if (ret)
-		return ret;
+	/*
+	 * Only an append needs the old contents; 'w' truncates (O_TRUNC from
+	 * apps_std.c), as stock adsprpcd's libc fopen() does.
+	 */
+	if (flags & O_APPEND) {
+		ret = copy_up(fds, rootfd, dirfd, vpath);
+		if (ret)
+			return ret;
+	}
 
+	/* copy_up() creates no directory for a new file: do it here */
 	ret = overlay_mkdir_parents(vpath);
 	if (ret)
 		return ret;
@@ -660,6 +746,10 @@ ssize_t hexagonfs_read(struct hexagonfs_fd **fds, int fileno, size_t size, void 
 int hexagonfs_readdir(struct hexagonfs_fd **fds, int fileno, size_t ent_size, char *ent)
 {
 	struct hexagonfs_fd *fd;
+	char path[PATH_MAX];
+	struct dirent *dent;
+	struct stat st;
+	int ret;
 
 	if (fileno < 0 || fileno >= HEXAGONFS_MAX_FD)
 		return -EBADF;
@@ -671,7 +761,53 @@ int hexagonfs_readdir(struct hexagonfs_fd **fds, int fileno, size_t ent_size, ch
 	if (fd->ops->readdir == NULL)
 		return -ENOSYS;
 
-	return fd->ops->readdir(fd, ent_size, ent);
+	if (!fd->overlay_listing) {
+		ret = fd->ops->readdir(fd, ent_size, ent);
+		if (ret || ent[0] != '\0' || !overlay_enabled() || fd->vpath == NULL)
+			return ret;
+
+		/* read-only entries done: go on with the overlay's own files */
+		fd->overlay_listing = true;
+		if (overlay_phys_path(fd->vpath, path, sizeof(path)) == 0)
+			fd->overlay_dir = opendir(path);
+	}
+
+	ent[0] = '\0';
+	if (fd->overlay_dir == NULL)
+		return 0;
+
+	/*
+	 * A group the DSP created lives only in the overlay; without this the
+	 * next boot would not load it (and, its config file being unchanged,
+	 * not regenerate it either).
+	 */
+	while ((dent = readdir(fd->overlay_dir)) != NULL) {
+		struct hexagonfs_fd *ro;
+
+		if (!strcmp(dent->d_name, ".") || !strcmp(dent->d_name, ".."))
+			continue;
+
+		if (fd->ops->openat == NULL)
+			continue;
+
+		/* listed already if the read-only tree has it */
+		if (fd->ops->openat(fd, dent->d_name, false, &ro) == 0) {
+			ro->ops->close(ro->data);
+			free(ro);
+			continue;
+		}
+
+		ret = snprintf(path, sizeof(path), "%s/%s", fd->vpath, dent->d_name);
+		if (ret < 0 || (size_t) ret >= sizeof(path)
+		 || overlay_stat(path, &st) || !S_ISREG(st.st_mode))
+			continue;
+
+		strncpy(ent, dent->d_name, ent_size);
+		ent[ent_size - 1] = '\0';
+		break;
+	}
+
+	return 0;
 }
 
 int hexagonfs_fstat(struct hexagonfs_fd **fds, int fileno, struct stat *stats)
@@ -738,11 +874,16 @@ int hexagonfs_remove(struct hexagonfs_fd **fds, int rootfd, int dirfd,
 	if (ret != -ENOENT)
 		return ret;
 
-	/* The file exists in the read-only tree only: refuse to delete it. */
+	/*
+	 * The file exists in the read-only tree only. It cannot be deleted
+	 * there, but the sensors PD removes a registry file right before it
+	 * renames the regenerated temp.json into its place: report success,
+	 * and the renamed file in the overlay shadows the read-only copy.
+	 */
 	fd = hexagonfs_openat(fds, rootfd, dirfd, name);
 	if (fd >= 0) {
 		hexagonfs_close(fds, fd);
-		return -EPERM;
+		return 0;
 	}
 
 	return -ENOENT;

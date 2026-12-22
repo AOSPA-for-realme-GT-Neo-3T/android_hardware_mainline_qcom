@@ -140,8 +140,8 @@ static uint32_t apps_std_fwrite(void *data,
 			      inbufs[1].p);
 	if (ret < 0) {
 		/*
-		 * Virtual files cannot be written; the firmware is happy as
-		 * long as the write is accepted.
+		 * Without a writable overlay there is nothing to write to; the
+		 * firmware is happy as long as the write is accepted.
 		 */
 		if (ret == -ENOSYS) {
 			first_out->written = first_in->buf_size;
@@ -175,7 +175,7 @@ static uint32_t apps_std_fopen_fd(void *data,
 	fd = hexagonfs_openat(ctx->fds, ctx->rootfd, ctx->rootfd, inbufs[0].p);
 	if (fd < 0) {
 		fprintf(stderr, "Could not open %s: %s\n",
-				(const char *) inbufs[0].p, strerror(errno));
+				(const char *) inbufs[0].p, strerror(-fd));
 		return AEE_EFAILED;
 	}
 
@@ -204,10 +204,6 @@ static uint32_t apps_std_fopen_with_env_fd(void *data,
 	char rw_mode;
 	int dirfd, fd;
 
-	/*
-	 * Write modes were only observed through fopen_with_env (method 19);
-	 * this method stays read-only.
-	 */
 	rw_mode = ((const char *) inbufs[3].p)[0];
 	if (rw_mode == 'w' || rw_mode == 'a')
 		fprintf(stderr, "Opening %s for writing (writes are discarded)\n",
@@ -229,7 +225,7 @@ static uint32_t apps_std_fopen_with_env_fd(void *data,
 	fd = hexagonfs_openat(ctx->fds, ctx->rootfd, dirfd, inbufs[2].p);
 	if (fd < 0) {
 		fprintf(stderr, "Could not open %s: %s\n",
-				(const char *) inbufs[2].p, strerror(errno));
+				(const char *) inbufs[2].p, strerror(-fd));
 		return AEE_EFAILED;
 	}
 
@@ -290,15 +286,16 @@ static uint32_t apps_std_fopen_with_env(void *data,
 			return AEE_EUNSUPPORTED;
 
 		/*
-		 * 'w' does not truncate the copied-up file: this firmware
-		 * reopens the same file for writing several times while it
-		 * builds its registry, so O_TRUNC loses everything written
-		 * before (measured: the registry shrank and the accelerometer
-		 * and proximity sensors disappeared from the sensor list).
+		 * 'w' truncates, 'a' appends: stock adsprpcd passes the mode to
+		 * libc fopen() (quic/fastrpc src/apps_std_imp.c). The SM8250
+		 * sensors PD writes each registry group with one 'w' open of a
+		 * temporary file that it then renames into place. (Upstream
+		 * PR #31 dropped O_TRUNC for SM8750 firmware, which reopens a
+		 * file; that is not this firmware.)
 		 */
 		fd = hexagonfs_openat_write(ctx->fds, ctx->rootfd, ctx->rootfd,
 					    inbufs[3].p,
-					    rw_mode == 'a' ? O_APPEND : 0);
+					    rw_mode == 'a' ? O_APPEND : O_TRUNC);
 		if (fd < 0) {
 			fprintf(stderr, "Could not open %s for writing: %s\n",
 					(const char *) inbufs[3].p,
@@ -306,6 +303,10 @@ static uint32_t apps_std_fopen_with_env(void *data,
 			return AEE_EFAILED;
 		}
 
+#ifdef HEXAGONRPC_VERBOSE
+		printf("openat(%s, %c) -> %d (overlay)\n",
+		       (const char *) inbufs[3].p, rw_mode, fd);
+#endif
 		*out = (uint32_t) fd;
 		return 0;
 	}
@@ -330,7 +331,7 @@ static uint32_t apps_std_fopen_with_env(void *data,
 	if (fd < 0) {
 		fprintf(stderr, "Could not open %s: %s\n",
 				(const char *) inbufs[3].p,
-				strerror(errno));
+				strerror(-fd));
 		return AEE_EFAILED;
 	}
 
@@ -483,7 +484,7 @@ static uint32_t apps_std_stat(void *data,
 	first_out->atimensec = (int64_t) stats.st_atim.tv_nsec;
 	first_out->mtime = (int64_t) stats.st_mtim.tv_sec;
 	first_out->mtimensec = (int64_t) stats.st_mtim.tv_nsec;
-	first_out->ctime = (int64_t) stats.st_ctim.tv_nsec;
+	first_out->ctime = (int64_t) stats.st_ctim.tv_sec;
 	first_out->ctimensec = (int64_t) stats.st_ctim.tv_nsec;
 
 	return 0;
@@ -550,20 +551,34 @@ static uint32_t apps_std_fsync(void *data,
 	struct apps_std_ctx *ctx = data;
 	const uint32_t *fd = inbufs[0].p;
 
-	return hexagonfs_fsync(ctx->fds, *fd) ? AEE_EFAILED : 0;
+	int ret = hexagonfs_fsync(ctx->fds, *fd);
+
+#ifdef HEXAGONRPC_VERBOSE
+	printf("fsync(%u) -> %d\n", *fd, ret);
+#endif
+	return ret ? AEE_EFAILED : 0;
 }
 
+/* count_sizes4 validates the lengths in buffer 0. Path data starts in
+ * buffer 1. For extended method 33 the first word of buffer 0 is the
+ * method ID itself, which looks like the string "!" on little endian. */
 static uint32_t apps_std_fremove(void *data,
 				 const struct fastrpc_io_buffer *inbufs,
 				 struct fastrpc_io_buffer *outbufs)
 {
 	struct apps_std_ctx *ctx = data;
-	const char *path = inbufs[0].p;
+	const char *path = inbufs[1].p;
+	int ret;
 
-	if (hexagonfs_remove(ctx->fds, ctx->rootfd, ctx->rootfd, path))
-		return AEE_EFAILED;
+	if (inbufs[1].s == 0 || path[inbufs[1].s - 1] != 0)
+		return AEE_EBADPARM;
 
-	return 0;
+	ret = hexagonfs_remove(ctx->fds, ctx->rootfd, ctx->rootfd, path);
+
+#ifdef HEXAGONRPC_VERBOSE
+	printf("remove(%s) -> %d\n", path, ret);
+#endif
+	return ret ? AEE_EFAILED : 0;
 }
 
 static uint32_t apps_std_frename(void *data,
@@ -571,11 +586,20 @@ static uint32_t apps_std_frename(void *data,
 				 struct fastrpc_io_buffer *outbufs)
 {
 	struct apps_std_ctx *ctx = data;
-	const char *from = inbufs[0].p;
-	const char *to = inbufs[1].p;
+	const char *from = inbufs[1].p;
+	const char *to = inbufs[2].p;
+	int ret;
 
-	return hexagonfs_rename(ctx->fds, ctx->rootfd, ctx->rootfd, from, to)
-		? AEE_EFAILED : 0;
+	if (inbufs[1].s == 0 || from[inbufs[1].s - 1] != 0
+	 || inbufs[2].s == 0 || to[inbufs[2].s - 1] != 0)
+		return AEE_EBADPARM;
+
+	ret = hexagonfs_rename(ctx->fds, ctx->rootfd, ctx->rootfd, from, to);
+
+#ifdef HEXAGONRPC_VERBOSE
+	printf("rename(%s, %s) -> %d\n", from, to, ret);
+#endif
+	return ret ? AEE_EFAILED : 0;
 }
 
 static const struct fastrpc_function_impl apps_std_procs[] = {

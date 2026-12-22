@@ -22,6 +22,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "hexagonfs.h"
 
@@ -31,6 +32,8 @@
 #define SENSORS_CONFIG		"/sensors/config/"
 #define SENSORS_REGISTRY	"/sensors/registry/"
 #define SNS_REG_CONFIG		"/sensors/sns_reg.conf"
+#define SNS_REG_VERSION_ALT	"/sensors/sns_reg_version"
+#define SENSORS_ODM_CONFIG	"/sensors/odm-config/"
 #define SYSFS_SOCINFO		"/socinfo/"
 
 static struct hexagonfs_dirent *hfs_mkdir(const char *name, size_t n_ents, ...)
@@ -112,9 +115,10 @@ static struct hexagonfs_dirent *hfs_map_or_empty(const char *name, const char *p
 struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
 {
 	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *socinfo;
-	char *sns_reg_version, *sns_reg_file_list;
+	char *sns_reg_version, *sns_reg_version_alt, *sns_reg_file_list;
+	char *sns_odm_cfg;
 	size_t n_prefix;
-	struct hexagonfs_dirent *persist_dir, *vendor_dir, *sns_dir;
+	struct hexagonfs_dirent *persist_dir, *vendor_dir;
 
 	n_prefix = strlen(prefix);
 
@@ -154,6 +158,42 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
 		strcat(sns_reg_version, "sns_reg_version");
 	}
 
+	/*
+	 * Android layout: sensors/registry links to persist's registry/registry
+	 * directory, and the version file is one level up, in persist's
+	 * sensors/registry. A missing version makes the sensors PD rebuild its
+	 * whole registry, so use sensors/sns_reg_version when it is provided.
+	 */
+	sns_reg_version_alt = malloc(n_prefix + strlen(SNS_REG_VERSION_ALT) + 1);
+	if (sns_reg_version_alt != NULL) {
+		strcpy(sns_reg_version_alt, prefix);
+		strcat(sns_reg_version_alt, SNS_REG_VERSION_ALT);
+		if (access(sns_reg_version_alt, R_OK) == 0) {
+			free(sns_reg_version);
+			sns_reg_version = sns_reg_version_alt;
+		} else {
+			free(sns_reg_version_alt);
+		}
+	}
+
+	/*
+	 * OPLUS layout: the parser walks /vendor/etc/sensors/config and then
+	 * /odm/etc/sensor/config (sns_reg_config "config="), keying the stored
+	 * config mtimes by full path. Serve the odm set from sensors/odm-config
+	 * when provided, else the vendor set at both paths as before.
+	 */
+	sns_odm_cfg = malloc(n_prefix + strlen(SENSORS_ODM_CONFIG) + 1);
+	if (sns_odm_cfg != NULL) {
+		strcpy(sns_odm_cfg, prefix);
+		strcat(sns_odm_cfg, SENSORS_ODM_CONFIG);
+		if (access(sns_odm_cfg, R_OK | X_OK) != 0) {
+			free(sns_odm_cfg);
+			sns_odm_cfg = sns_cfg;
+		}
+	} else {
+		sns_odm_cfg = sns_cfg;
+	}
+
 	if (sns_reg_file_list != NULL) {
 		strcpy(sns_reg_file_list, prefix);
 		strcat(sns_reg_file_list, SENSORS_REGISTRY);
@@ -175,7 +215,13 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
 	 * Some platforms need this in / and some need it in /mnt/vendor. Form
 	 * a hard link between both locations.
 	 */
-	persist_dir = hfs_mkdir("persist", 1,
+	/*
+	 * OPLUS firmware also reads its factory calibration from
+	 * /mnt/vendor/persist/engineermode (cali_coe): serve it read-only,
+	 * empty where the directory does not exist.
+	 */
+	persist_dir = hfs_mkdir("persist", 2,
+				hfs_map_or_empty("engineermode", "/mnt/vendor/persist/engineermode"),
 				hfs_mkdir("sensors", 1,
 					hfs_mkdir("registry", 3,
 						hfs_map("registry", sns_reg),
@@ -186,43 +232,37 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
 		      );
 
 	/*
-	 * sdm845-lg-judyln (LG G7 ThinQ) has this path hardcoded in slpi.mbn
-	 */
-	sns_dir = hfs_mkdir("sns", 1,
-			hfs_mkdir("sensors", 1,
-				hfs_mkdir("registry", 1,
-					hfs_map("registry", sns_reg)
-				)
-			)
-		  );
-
-
-	/*
 	 * Some platforms need vendor in / and some need it in /system. Form
 	 * a hard link between both locations.
 	 */
 	vendor_dir = hfs_mkdir("vendor", 1,
 				hfs_mkdir("etc", 2,
-					hfs_mkdir("sensors", 3,
+					hfs_mkdir("sensors", 2,
 						hfs_map_or_empty("config", sns_cfg),
-						hfs_mkdir("registry", 1,
-							hfs_map_or_empty("config", sns_cfg)
-						),
 						hfs_map("sns_reg_config", sns_reg_config)
 					),
 					hfs_map("acdbdata", acdbdata)
 				)
 			);
 
+	/*
+	 * OPLUS (realme/OnePlus) sns_reg_config points the registry parser at
+	 * /odm/etc/sensor/config: serve the odm set there (see sns_odm_cfg).
+	 */
 	return hfs_mkdir("/", 7,
+			hfs_mkdir("odm", 1,
+				hfs_mkdir("etc", 1,
+					hfs_mkdir("sensor", 1,
+						hfs_map_or_empty("config", sns_odm_cfg)
+					)
+				)
+			),
 			hfs_mkdir("mnt", 1,
-				hfs_mkdir("vendor", 2,
-					persist_dir,
-					sns_dir
+				hfs_mkdir("vendor", 1,
+					persist_dir
 				)
 			),
 			persist_dir,
-			sns_dir,
 			hfs_mkdir("sys", 1,
 				hfs_mkdir("devices", 1,
 					hfs_map_or_empty("soc0", socinfo)

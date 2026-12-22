@@ -2,14 +2,16 @@ cc_binary {
     name: "hexagonrpcd",
     defaults: ["hexagonrpc_defaults"],
     srcs: [
-        "aee_error.c",
         "apps_mem.c",
         "apps_std.c",
+        "interface/adsp_default_listener.c",
+        "interface/adsp_listener.c",
+        "interface/apps_mem.c",
+        "interface/apps_std.c",
         "hexagonfs.c",
         "hexagonfs_mapped.c",
         "hexagonfs_plat_subtype_name.c",
         "hexagonfs_virt_dir.c",
-        "interfaces.c",
         "iobuffer.c",
         "listener.c",
         "localctl.c",
@@ -18,6 +20,11 @@ cc_binary {
     ],
     shared_libs: [
         "libhexagonrpc",
+    ],
+    // RMX3371 bring-up: log every file operation of the DSP
+    cflags: [
+        "-DHEXAGONRPC_VERBOSE",
+        "-Wno-format",
     ],
     vendor: true,
 }
