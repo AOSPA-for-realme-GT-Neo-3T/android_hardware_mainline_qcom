@@ -14,12 +14,23 @@
 
 #include <cerrno>
 #include <future>
+#include <memory>
 
 namespace aidl::android::hardware::sensors::mainline {
 
 namespace {
 
+/*
+ * Owned by the GLib source and freed when the source is destroyed.
+ *
+ * It must not live on the stack of Invoke(): set_value() releases the caller,
+ * which can start its next Invoke() with a context at the same address before
+ * GLib has called InvokeDestroyed() for the finished one. That call would then
+ * cancel the new request while it is still queued, and its task would be gone
+ * when the worker gets to it (std::bad_function_call, seen under full CPU load).
+ */
 struct InvokeContext {
+    // Belongs to the caller of Invoke(), which waits until the result is set.
     const GlibWorker::Task* task = nullptr;
     std::promise<int32_t> result;
     // Only touched on the thread dispatching the source.
@@ -36,7 +47,7 @@ gboolean InvokeTrampoline(gpointer data) {
 
 // Runs when the source is destroyed, after the callback or instead of it.
 void InvokeDestroyed(gpointer data) {
-    auto* context = static_cast<InvokeContext*>(data);
+    std::unique_ptr<InvokeContext> context(static_cast<InvokeContext*>(data));
     if (!context->completed) {
         LOG(ERROR) << "GLib task discarded before it could run";
         context->completed = true;
@@ -88,9 +99,9 @@ int32_t GlibWorker::Invoke(const Task& task) {
         return task();
     }
 
-    InvokeContext context;
-    context.task = &task;
-    std::future<int32_t> future = context.result.get_future();
+    auto context = std::make_unique<InvokeContext>();
+    context->task = &task;
+    std::future<int32_t> future = context->result.get_future();
 
     /*
      * Attach the task as an idle source instead of using
@@ -105,7 +116,7 @@ int32_t GlibWorker::Invoke(const Task& task) {
      */
     GSource* source = g_idle_source_new();
     g_source_set_priority(source, G_PRIORITY_DEFAULT);
-    g_source_set_callback(source, InvokeTrampoline, &context, InvokeDestroyed);
+    g_source_set_callback(source, InvokeTrampoline, context.release(), InvokeDestroyed);
     g_source_attach(source, g_main_context_default());
     g_source_unref(source);
 
