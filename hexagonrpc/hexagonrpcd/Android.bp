@@ -21,7 +21,7 @@ cc_binary {
     shared_libs: [
         "libhexagonrpc",
     ],
-    // RMX3371 bring-up: log every file operation of the DSP
+    // spartan bring-up: log every file operation of the DSP
     cflags: [
         "-DHEXAGONRPC_VERBOSE",
         "-Wno-format",
